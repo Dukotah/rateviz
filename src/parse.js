@@ -198,10 +198,16 @@ export function interpretReset(value, now = Date.now()) {
     return { kind: 'relative-seconds', resetAtMs: now + num * 1000, secondsUntil: num };
   }
 
-  // HTTP-date (e.g. Retry-After: Wed, 21 Oct 2026 07:28:00 GMT)
-  const parsed = Date.parse(raw);
-  if (!Number.isNaN(parsed)) {
-    return { kind: 'http-date', resetAtMs: parsed, secondsUntil: Math.round((parsed - now) / 1000) };
+  // HTTP-date (e.g. Retry-After: Wed, 21 Oct 2026 07:28:00 GMT). Real HTTP-dates
+  // (and ISO-8601) always contain letters (month/day names, "T"/"Z", "GMT"). We
+  // require at least one letter before trusting Date.parse, because V8's
+  // Date.parse silently reads bare numeric strings like "2.5" or "5.5.5" as
+  // years, which would otherwise yield nonsensical reset times.
+  if (/[a-z]/i.test(raw)) {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) {
+      return { kind: 'http-date', resetAtMs: parsed, secondsUntil: Math.round((parsed - now) / 1000) };
+    }
   }
 
   return { kind: 'unknown', resetAtMs: null, secondsUntil: null };
@@ -220,14 +226,24 @@ export function interpretRetryAfter(value, now = Date.now()) {
   if (secs != null) {
     return { present: true, secondsUntil: secs, retryAtMs: now + secs * 1000, kind: 'delta-seconds' };
   }
-  const parsed = Date.parse(raw);
-  if (!Number.isNaN(parsed)) {
-    return {
-      present: true,
-      secondsUntil: Math.round((parsed - now) / 1000),
-      retryAtMs: parsed,
-      kind: 'http-date',
-    };
+  // Some APIs send a fractional Retry-After (e.g. "1.5"); RFC 7231 mandates an
+  // integer, but treat a lone number as delta-seconds rather than a date.
+  const frac = toNum(raw);
+  if (frac != null) {
+    return { present: true, secondsUntil: frac, retryAtMs: now + frac * 1000, kind: 'delta-seconds' };
+  }
+  // Only trust Date.parse when the value actually looks date-like (has letters):
+  // V8's Date.parse would otherwise read bare numeric junk as a bogus year.
+  if (/[a-z]/i.test(raw)) {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) {
+      return {
+        present: true,
+        secondsUntil: Math.round((parsed - now) / 1000),
+        retryAtMs: parsed,
+        kind: 'http-date',
+      };
+    }
   }
   return { present: true, secondsUntil: null, retryAtMs: null, kind: 'unknown' };
 }
@@ -249,9 +265,11 @@ export function analyze(text, now = Date.now()) {
   const resetH = firstPresent(map, RESET_NAMES);
   const usedH = firstPresent(map, USED_NAMES);
 
-  const limit = limitH ? toInt(limitH.value) : null;
-  const remaining = remainingH ? toInt(remainingH.value) : null;
-  let used = usedH ? toInt(usedH.value) : null;
+  // Use toNum (not toInt): some providers report fractional quota values —
+  // e.g. Reddit sends x-ratelimit-remaining like "297.0".
+  const limit = limitH ? toNum(limitH.value) : null;
+  const remaining = remainingH ? toNum(remainingH.value) : null;
+  let used = usedH ? toNum(usedH.value) : null;
 
   // Derive used from limit-remaining if not explicitly present.
   if (used == null && limit != null && remaining != null) {
@@ -311,7 +329,7 @@ function buildWarnings({ limit, remaining, used, reset, retryAfter, status }) {
   if (status === 429 && !retryAfter.present) {
     w.push('Got a 429 but no Retry-After header — back off with exponential jitter instead of guessing.');
   }
-  if (remaining != null && limit != null && remaining < 0) {
+  if (remaining != null && remaining < 0) {
     w.push('Remaining is negative, which usually means a burst/secondary limit tripped.');
   }
   if (limit != null && remaining != null && used != null && used !== limit - remaining) {

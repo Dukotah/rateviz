@@ -282,3 +282,82 @@ test('analyze percent from used when remaining absent', () => {
   assert.equal(a.percentUsed, 25);
   assert.equal(a.percentRemaining, 75);
 });
+
+// ── Adversarial regression tests (added in QA) ───────────────────────────────
+
+test('interpretRetryAfter rejects bare numeric junk instead of parsing as a date', () => {
+  // Regression: V8 Date.parse("2.5") returns a bogus year-2005 timestamp.
+  const r = interpretRetryAfter('2.5', NOW);
+  assert.equal(r.kind, 'delta-seconds');
+  assert.equal(r.secondsUntil, 2.5);
+  assert.equal(r.retryAtMs, NOW + 2500);
+});
+
+test('interpretRetryAfter returns unknown for dotted numeric garbage', () => {
+  // "5.5.5" must NOT be silently parsed as a date.
+  const r = interpretRetryAfter('5.5.5', NOW);
+  assert.equal(r.kind, 'unknown');
+  assert.equal(r.secondsUntil, null);
+  assert.equal(r.retryAtMs, null);
+});
+
+test('interpretReset does not misread dotted numeric junk as an HTTP-date', () => {
+  const r = interpretReset('5.5.5', NOW);
+  assert.equal(r.kind, 'unknown');
+  assert.equal(r.resetAtMs, null);
+});
+
+test('interpretReset treats a lone fractional value as relative seconds, not a date', () => {
+  const r = interpretReset('2.5', NOW);
+  assert.equal(r.kind, 'relative-seconds');
+  assert.equal(r.secondsUntil, 2.5);
+});
+
+test('interpretReset still parses genuine HTTP-dates and ISO strings', () => {
+  assert.equal(interpretReset('Wed, 21 Oct 2026 07:28:00 GMT', NOW).kind, 'http-date');
+  assert.equal(interpretReset('2026-10-21T07:28:00Z', NOW).kind, 'http-date');
+});
+
+test('interpretReset boundary: 1e9 is epoch-s, one below is relative', () => {
+  assert.equal(interpretReset('1000000000', NOW).kind, 'epoch-s');
+  assert.equal(interpretReset('999999999', NOW).kind, 'relative-seconds');
+});
+
+test('parseDuration rejects a leading dot and unknown units', () => {
+  assert.equal(parseDuration('.5s'), null);
+  assert.equal(parseDuration('1x2s'), null);
+  assert.equal(parseDuration('m'), null);
+});
+
+test('analyze survives huge pasted input without hanging', () => {
+  const big = 'x-ratelimit-limit: 100\n'.repeat(20000);
+  const a = analyze(big, NOW);
+  assert.equal(a.headerCount, 20000);
+  assert.equal(a.limit, 100);
+});
+
+test('analyze ignores unicode / non-token header names but keeps valid ones', () => {
+  const a = analyze('x-ratelimit-limit: 100\n\u{1F4A5}emoji: v\nx-ratelimit-remaining: 5', NOW);
+  assert.equal(a.limit, 100);
+  assert.equal(a.remaining, 5);
+});
+
+test('analyze warns on negative remaining even without a limit header', () => {
+  // A burst/secondary limit can report negative remaining with no limit present.
+  const a = analyze('x-ratelimit-remaining: -5', NOW);
+  assert.equal(a.remaining, -5);
+  assert.ok(a.warnings.some((w) => /negative/i.test(w)));
+});
+
+test('analyze accepts fractional remaining (Reddit sends "297.0")', () => {
+  const a = analyze('x-ratelimit-used: 3\nx-ratelimit-remaining: 297.0\nx-ratelimit-reset: 240', NOW);
+  assert.equal(a.remaining, 297);
+  assert.equal(a.used, 3);
+});
+
+test('analyze on empty input reports no data and does not throw', () => {
+  const a = analyze('', NOW);
+  assert.equal(a.hasAnyRateLimitData, false);
+  assert.equal(a.headerCount, 0);
+  assert.deepEqual(a.warnings, []);
+});
