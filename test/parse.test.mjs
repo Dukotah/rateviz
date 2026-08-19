@@ -1,0 +1,284 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseHeaders,
+  toInt,
+  toNum,
+  parseDuration,
+  interpretReset,
+  interpretRetryAfter,
+  analyze,
+  formatRelative,
+} from '../src/parse.js';
+
+// Fixed clock for deterministic reset math: 2024-01-01T00:00:00Z
+const NOW = 1704067200000;
+
+test('parseHeaders splits basic Name: value lines', () => {
+  const r = parseHeaders('X-RateLimit-Limit: 5000\nX-RateLimit-Remaining: 10');
+  assert.equal(r.headers.length, 2);
+  assert.equal(r.map['x-ratelimit-limit'], '5000');
+  assert.equal(r.map['x-ratelimit-remaining'], '10');
+});
+
+test('parseHeaders lowercases name but keeps rawName', () => {
+  const r = parseHeaders('X-RateLimit-Limit: 5000');
+  assert.equal(r.headers[0].name, 'x-ratelimit-limit');
+  assert.equal(r.headers[0].rawName, 'X-RateLimit-Limit');
+});
+
+test('parseHeaders extracts HTTP status line', () => {
+  const r = parseHeaders('HTTP/2 429\nx-ratelimit-remaining: 0');
+  assert.equal(r.status, 429);
+  assert.equal(r.headers.length, 1);
+});
+
+test('parseHeaders extracts HTTP/1.1 status with reason text', () => {
+  const r = parseHeaders('HTTP/1.1 429 Too Many Requests\nretry-after: 5');
+  assert.equal(r.status, 429);
+  assert.equal(r.statusText, 'Too Many Requests');
+});
+
+test('parseHeaders handles curl -v response prefix "< "', () => {
+  const r = parseHeaders('< HTTP/2 200\n< x-ratelimit-limit: 60\n> GET / HTTP/2\n> host: x');
+  assert.equal(r.status, 200);
+  assert.equal(r.map['x-ratelimit-limit'], '60');
+  // request lines ("> ...") are dropped
+  assert.equal(r.headers.length, 1);
+});
+
+test('parseHeaders drops curl info lines "* ..."', () => {
+  const r = parseHeaders('* Connected to host\n< x-ratelimit-limit: 1');
+  assert.equal(r.headers.length, 1);
+});
+
+test('parseHeaders ignores lines with no colon', () => {
+  const r = parseHeaders('this is not a header\nx-ratelimit-limit: 5');
+  assert.equal(r.headers.length, 1);
+});
+
+test('parseHeaders ignores invalid header token names (spaces in name)', () => {
+  const r = parseHeaders('GET /path HTTP/1.1: value\nx-ratelimit-limit: 5');
+  // "GET /path HTTP/1.1" contains spaces → not a valid token, so it is dropped
+  assert.equal(r.headers.length, 1);
+  assert.equal(r.headers[0].name, 'x-ratelimit-limit');
+});
+
+test('parseHeaders preserves duplicate headers in order but map is last-wins', () => {
+  const r = parseHeaders('x-foo: a\nx-foo: b');
+  assert.equal(r.headers.length, 2);
+  assert.equal(r.map['x-foo'], 'b');
+});
+
+test('parseHeaders handles CRLF line endings', () => {
+  const r = parseHeaders('x-ratelimit-limit: 5\r\nx-ratelimit-remaining: 2\r\n');
+  assert.equal(r.headers.length, 2);
+});
+
+test('parseHeaders tolerates non-string input', () => {
+  const r = parseHeaders(null);
+  assert.equal(r.headers.length, 0);
+  assert.equal(r.status, null);
+});
+
+test('parseHeaders keeps colons inside values (timestamps)', () => {
+  const r = parseHeaders('retry-after: Wed, 21 Oct 2026 07:28:00 GMT');
+  assert.equal(r.map['retry-after'], 'Wed, 21 Oct 2026 07:28:00 GMT');
+});
+
+test('toInt parses clean integers and rejects junk', () => {
+  assert.equal(toInt('42'), 42);
+  assert.equal(toInt(' 42 '), 42);
+  assert.equal(toInt('42.5'), null);
+  assert.equal(toInt('abc'), null);
+  assert.equal(toInt(null), null);
+});
+
+test('toNum parses floats', () => {
+  assert.equal(toNum('297.0'), 297);
+  assert.equal(toNum('42'), 42);
+  assert.equal(toNum('nope'), null);
+});
+
+test('parseDuration handles OpenAI-style compound durations', () => {
+  assert.equal(parseDuration('6m0s'), 360);
+  assert.equal(parseDuration('1h30m'), 5400);
+  assert.equal(parseDuration('1s'), 1);
+  assert.equal(parseDuration('300ms'), 0.3);
+});
+
+test('parseDuration rejects non-duration strings', () => {
+  assert.equal(parseDuration('hello'), null);
+  assert.equal(parseDuration('12'), null); // no unit
+  assert.equal(parseDuration('6m junk'), null);
+  assert.equal(parseDuration(''), null);
+});
+
+test('interpretReset detects absolute epoch seconds', () => {
+  const r = interpretReset('1704067260', NOW); // 60s after NOW
+  assert.equal(r.kind, 'epoch-s');
+  assert.equal(r.secondsUntil, 60);
+  assert.equal(r.resetAtMs, 1704067260000);
+});
+
+test('interpretReset detects millisecond epoch', () => {
+  const r = interpretReset('1704067260000', NOW);
+  assert.equal(r.kind, 'epoch-ms');
+  assert.equal(r.secondsUntil, 60);
+});
+
+test('interpretReset detects relative seconds for small numbers', () => {
+  const r = interpretReset('240', NOW);
+  assert.equal(r.kind, 'relative-seconds');
+  assert.equal(r.secondsUntil, 240);
+  assert.equal(r.resetAtMs, NOW + 240000);
+});
+
+test('interpretReset detects duration strings', () => {
+  const r = interpretReset('6m0s', NOW);
+  assert.equal(r.kind, 'duration');
+  assert.equal(r.secondsUntil, 360);
+});
+
+test('interpretReset detects HTTP-date', () => {
+  const r = interpretReset('Wed, 21 Oct 2026 07:28:00 GMT', NOW);
+  assert.equal(r.kind, 'http-date');
+  assert.ok(r.resetAtMs > NOW);
+});
+
+test('interpretReset returns none for empty', () => {
+  assert.equal(interpretReset('', NOW).kind, 'none');
+  assert.equal(interpretReset(null, NOW).kind, 'none');
+});
+
+test('interpretReset returns unknown for garbage', () => {
+  assert.equal(interpretReset('%%%', NOW).kind, 'unknown');
+});
+
+test('interpretRetryAfter parses delta-seconds', () => {
+  const r = interpretRetryAfter('5', NOW);
+  assert.equal(r.present, true);
+  assert.equal(r.kind, 'delta-seconds');
+  assert.equal(r.secondsUntil, 5);
+  assert.equal(r.retryAtMs, NOW + 5000);
+});
+
+test('interpretRetryAfter parses HTTP-date form', () => {
+  const r = interpretRetryAfter('Wed, 21 Oct 2026 07:28:00 GMT', NOW);
+  assert.equal(r.present, true);
+  assert.equal(r.kind, 'http-date');
+});
+
+test('interpretRetryAfter absent when missing', () => {
+  const r = interpretRetryAfter(undefined, NOW);
+  assert.equal(r.present, false);
+});
+
+test('analyze computes percentages and used from limit-remaining', () => {
+  const a = analyze('x-ratelimit-limit: 100\nx-ratelimit-remaining: 25', NOW);
+  assert.equal(a.limit, 100);
+  assert.equal(a.remaining, 25);
+  assert.equal(a.used, 75);
+  assert.equal(a.percentRemaining, 25);
+  assert.equal(a.percentUsed, 75);
+});
+
+test('analyze flags rateLimited when remaining is 0 and limit present', () => {
+  const a = analyze('x-ratelimit-limit: 100\nx-ratelimit-remaining: 0', NOW);
+  assert.equal(a.rateLimited, true);
+});
+
+test('analyze flags rateLimited on 429 status', () => {
+  const a = analyze('HTTP/2 429\ncontent-type: application/json', NOW);
+  assert.equal(a.rateLimited, true);
+});
+
+test('analyze flags rateLimited when Retry-After present', () => {
+  const a = analyze('HTTP/1.1 200 OK\nretry-after: 10', NOW);
+  assert.equal(a.rateLimited, true);
+  assert.equal(a.retryAfter.secondsUntil, 10);
+});
+
+test('analyze uses hyphenated x-rate-limit-* (Twitter) names', () => {
+  const a = analyze('x-rate-limit-limit: 900\nx-rate-limit-remaining: 12\nx-rate-limit-reset: 1704067260', NOW);
+  assert.equal(a.limit, 900);
+  assert.equal(a.remaining, 12);
+  assert.equal(a.reset.kind, 'epoch-s');
+});
+
+test('analyze reads OpenAI request-bucket headers', () => {
+  const a = analyze('x-ratelimit-limit-requests: 3500\nx-ratelimit-remaining-requests: 3480\nx-ratelimit-reset-requests: 6m0s', NOW);
+  assert.equal(a.limit, 3500);
+  assert.equal(a.remaining, 3480);
+  assert.equal(a.reset.kind, 'duration');
+  assert.equal(a.reset.secondsUntil, 360);
+});
+
+test('analyze reads un-prefixed RateLimit-* (IETF draft)', () => {
+  const a = analyze('ratelimit-limit: 100\nratelimit-remaining: 42\nratelimit-reset: 30', NOW);
+  assert.equal(a.limit, 100);
+  assert.equal(a.remaining, 42);
+  assert.equal(a.reset.kind, 'relative-seconds');
+});
+
+test('analyze hasAnyRateLimitData false for irrelevant headers', () => {
+  const a = analyze('content-type: application/json\nserver: nginx', NOW);
+  assert.equal(a.hasAnyRateLimitData, false);
+});
+
+test('analyze warns when 429 but no Retry-After', () => {
+  const a = analyze('HTTP/2 429\nx-ratelimit-remaining: 0\nx-ratelimit-limit: 100', NOW);
+  assert.ok(a.warnings.some((w) => /no Retry-After/i.test(w)));
+});
+
+test('analyze warns when under 10% quota remains', () => {
+  const a = analyze('x-ratelimit-limit: 100\nx-ratelimit-remaining: 5', NOW);
+  assert.ok(a.warnings.some((w) => /10%/.test(w)));
+});
+
+test('analyze warns when used != limit - remaining', () => {
+  const a = analyze('x-ratelimit-limit: 100\nx-ratelimit-remaining: 40\nx-ratelimit-used: 55', NOW);
+  assert.ok(a.warnings.some((w) => /reserved\/in-flight/i.test(w)));
+});
+
+test('analyze warns on stale reset in the past', () => {
+  const a = analyze('x-ratelimit-limit: 100\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 1704067140', NOW); // 60s before NOW
+  assert.ok(a.warnings.some((w) => /past/i.test(w)));
+});
+
+test('analyze guards against divide by zero when limit is 0', () => {
+  const a = analyze('x-ratelimit-limit: 0\nx-ratelimit-remaining: 0', NOW);
+  assert.equal(a.percentRemaining, null);
+});
+
+test('analyze parses full GitHub 429 blob', () => {
+  const blob = `HTTP/2 429
+server: GitHub.com
+x-github-request-id: 8B4A:1F2C
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 0
+x-ratelimit-used: 5000
+x-ratelimit-reset: 1704070800`;
+  const a = analyze(blob, NOW);
+  assert.equal(a.status, 429);
+  assert.equal(a.limit, 5000);
+  assert.equal(a.remaining, 0);
+  assert.equal(a.used, 5000);
+  assert.equal(a.reset.kind, 'epoch-s');
+  assert.equal(a.rateLimited, true);
+});
+
+test('formatRelative renders future and past', () => {
+  assert.equal(formatRelative(0), 'just now');
+  assert.equal(formatRelative(45), 'in 45s');
+  assert.equal(formatRelative(90), 'in 1m 30s');
+  assert.equal(formatRelative(3661), 'in 1h 1m');
+  assert.equal(formatRelative(-30), '30s ago');
+  assert.equal(formatRelative(null), '—');
+});
+
+test('analyze percent from used when remaining absent', () => {
+  const a = analyze('x-ratelimit-limit: 200\nx-ratelimit-used: 50', NOW);
+  assert.equal(a.percentUsed, 25);
+  assert.equal(a.percentRemaining, 75);
+});

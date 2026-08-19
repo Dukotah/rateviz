@@ -1,0 +1,27 @@
+{
+  "name": "rateviz",
+  "version": "1.0.0",
+  "description": "API rate limit header visualizer — paste any response and decode every X-RateLimit-*, RateLimit-* and Retry-After header into a live dashboard with usage, remaining calls, reset countdown, and provider-specific tips.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Dukotah",
+  "homepage": "https://dukotah.github.io/rateviz/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dukotah/rateviz.git"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "rate-limit",
+    "x-ratelimit-remaining",
+    "retry-after",
+    "429",
+    "http-headers",
+    "api",
+    "github-api",
+    "openai",
+    "developer-tools"
+  ]
+}

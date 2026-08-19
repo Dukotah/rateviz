@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RateViz — API Rate Limit Header Visualizer & Retry-After Calculator</title>
+  <meta name="description" content="Paste any API response headers and RateViz decodes every X-RateLimit-* and Retry-After header into a clean dashboard: usage, remaining calls, reset time, live countdown, and provider-specific tips for GitHub, OpenAI, Stripe, Shopify and more. Zero accounts, nothing leaves your browser." />
+  <link rel="stylesheet" href="styles/main.css" />
+</head>
+<body>
+  <header class="site">
+    <div class="wrap">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">R/V</div>
+        <div><h1>RateViz</h1></div>
+      </div>
+      <p class="tagline">
+        Paste any API response headers (or a <code>curl -v</code> dump) and RateViz decodes every
+        <code>X-RateLimit-*</code>, <code>RateLimit-*</code> and <code>Retry-After</code> header into a
+        clean dashboard — quota used, calls remaining, reset time, a live countdown, and
+        provider-specific guidance for 12 popular APIs. Everything runs in your browser; nothing is uploaded.
+      </p>
+      <nav class="header-links" aria-label="Page sections">
+        <a href="#tool">Decode headers</a>
+        <a href="#headers">Header glossary</a>
+        <a href="#resets">Reset formats</a>
+        <a href="#backoff">Backoff guide</a>
+        <a href="#providers">Provider guide</a>
+        <a href="https://github.com/Dukotah/rateviz">Source</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" id="tool">
+    <section class="card" aria-labelledby="s1">
+      <div class="step-label"><span class="step-num">1</span> Paste the response</div>
+      <h2 id="s1">Your raw response headers</h2>
+      <p class="hint">
+        Copy the headers from your browser DevTools, a <code>curl -v</code> / <code>curl -i</code> run,
+        or your 429 log line. Both <code>X-RateLimit-*</code> and <code>curl</code>'s <code>&lt;</code>-prefixed
+        lines are understood.
+      </p>
+      <label for="input" class="sr-only">Raw HTTP response headers</label>
+      <textarea id="input" spellcheck="false" autocapitalize="off" autocomplete="off"
+        placeholder="HTTP/2 429&#10;x-ratelimit-limit: 5000&#10;x-ratelimit-remaining: 0&#10;x-ratelimit-used: 5000&#10;x-ratelimit-reset: 1735689600&#10;retry-after: 42"></textarea>
+      <div class="row">
+        <button type="button" id="clear" class="btn-ghost">Clear</button>
+        <span class="examples-label">or try an example:</span>
+        <div class="examples" id="examples" aria-label="Load an example"></div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="s2" aria-live="polite">
+      <div class="step-label"><span class="step-num">2</span> The dashboard</div>
+      <h2 id="s2" class="sr-only">Rate limit dashboard</h2>
+      <div id="dashboard"></div>
+    </section>
+
+    <section class="card" id="headers" aria-labelledby="h-headers">
+      <h2 id="h-headers">What each header means</h2>
+      <p class="hint">The names differ by provider, but they map onto the same handful of concepts.</p>
+      <div id="header-ref" class="ref-list"></div>
+    </section>
+
+    <section class="card" id="resets" aria-labelledby="h-resets">
+      <h2 id="h-resets">Decoding the reset value</h2>
+      <p class="hint">
+        <code>X-RateLimit-Reset</code> is the single most confusing header because every provider encodes it
+        differently. RateViz auto-detects which of these it is.
+      </p>
+      <div id="reset-ref" class="ref-list"></div>
+    </section>
+
+    <section class="card" id="backoff" aria-labelledby="h-backoff">
+      <h2 id="h-backoff">How to back off correctly</h2>
+      <ul id="backoff-ref" class="tips big-tips"></ul>
+    </section>
+
+    <section class="card" id="providers" aria-labelledby="h-providers">
+      <h2 id="h-providers">Provider guide</h2>
+      <p class="hint">How each major API encodes its limits, and the gotchas that cause most 429s.</p>
+      <div id="providers-ref" class="pgrid"></div>
+    </section>
+  </main>
+
+  <footer class="site-foot">
+    <div class="wrap">
+      <p>
+        RateViz runs entirely in your browser — no accounts, no servers, nothing uploaded.
+        Open source under MIT ·
+        <a href="https://github.com/Dukotah/rateviz">github.com/Dukotah/rateviz</a>
+      </p>
+    </div>
+  </footer>
+
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
