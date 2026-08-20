@@ -463,11 +463,24 @@ export function buildBuckets(map, now = Date.now()) {
 
   // 4. Classic single scalar bucket (only if nothing scalar was consumed above
   //    already and the plain headers exist).
-  const limitH = firstPresent(map, LIMIT_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
-  const remainingH = firstPresent(map, REMAINING_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
-  const resetH = firstPresent(map, RESET_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
+  const scalarLimitNames = LIMIT_NAMES.filter((n) => !/-requests$|-tokens$/.test(n));
+  const scalarRemainingNames = REMAINING_NAMES.filter((n) => !/-requests$|-tokens$/.test(n));
+  const scalarResetNames = RESET_NAMES.filter((n) => !/-requests$|-tokens$/.test(n));
+  const limitH = firstPresent(map, scalarLimitNames);
+  const remainingH = firstPresent(map, scalarRemainingNames);
+  const resetH = firstPresent(map, scalarResetNames);
   const usedH = firstPresent(map, USED_NAMES);
-  if (limitH || remainingH || usedH || resetH) {
+  // When the combined IETF `RateLimit:` header already produced a bucket, the only
+  // scalar names that would fire here are the un-prefixed `ratelimit-*` fields —
+  // which are the *same* standard restated. Skip them so we don't emit a duplicate
+  // bucket for one quota. A distinct `x-ratelimit-*` vendor bucket is still kept.
+  const scalarIsRedundantWithCombined =
+    combined &&
+    (!limitH || limitH.name === 'ratelimit-limit') &&
+    (!remainingH || remainingH.name === 'ratelimit-remaining') &&
+    (!resetH || resetH.name === 'ratelimit-reset') &&
+    !usedH;
+  if ((limitH || remainingH || usedH || resetH) && !scalarIsRedundantWithCombined) {
     buckets.push(
       makeBucket(
         {

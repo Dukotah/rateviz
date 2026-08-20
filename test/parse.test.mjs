@@ -483,6 +483,28 @@ test('analyze parses combined IETF single RateLimit header', () => {
   assert.equal(a.buckets[0].name, 'RateLimit');
 });
 
+test('combined RateLimit + redundant un-prefixed scalars yield one bucket, not two', () => {
+  // A server that sends both the combined field and the same values restated as
+  // separate un-prefixed fields must not produce a duplicate bucket for one quota.
+  const a = analyze(
+    'RateLimit: limit=100, remaining=50, reset=60\nRateLimit-Limit: 100\nRateLimit-Remaining: 50',
+    NOW
+  );
+  assert.equal(a.buckets.length, 1);
+  assert.equal(a.buckets[0].name, 'RateLimit');
+  assert.equal(a.remaining, 50);
+});
+
+test('combined RateLimit alongside a distinct x-ratelimit bucket keeps both', () => {
+  // A genuinely different vendor bucket must still be kept, not swallowed.
+  const a = analyze(
+    'RateLimit: limit=100, remaining=50, reset=60\nX-RateLimit-Limit: 5000\nX-RateLimit-Remaining: 10',
+    NOW
+  );
+  const names = a.buckets.map((b) => b.name).sort();
+  assert.deepEqual(names, ['RateLimit', 'requests']);
+});
+
 test('analyze parses Anthropic prefixed multi-bucket families incl output-tokens', () => {
   const a = analyze(`anthropic-ratelimit-requests-limit: 1000
 anthropic-ratelimit-requests-remaining: 998
