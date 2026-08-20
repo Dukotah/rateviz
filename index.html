@@ -18,7 +18,7 @@
         Paste any API response headers (or a <code>curl -v</code> dump) and RateViz decodes every
         <code>X-RateLimit-*</code>, <code>RateLimit-*</code> and <code>Retry-After</code> header into a
         clean dashboard — quota used, calls remaining, reset time, a live countdown, and
-        provider-specific guidance for 12 popular APIs. Everything runs in your browser; nothing is uploaded.
+        provider-specific guidance for 19 popular APIs. Everything runs in your browser; nothing is uploaded.
       </p>
       <nav class="header-links" aria-label="Page sections">
         <a href="#tool">Decode headers</a>
@@ -45,6 +45,11 @@
         placeholder="HTTP/2 429&#10;x-ratelimit-limit: 5000&#10;x-ratelimit-remaining: 0&#10;x-ratelimit-used: 5000&#10;x-ratelimit-reset: 1735689600&#10;retry-after: 42"></textarea>
       <div class="row">
         <button type="button" id="clear" class="btn-ghost">Clear</button>
+        <button type="button" id="copy-link" class="btn-ghost" title="Copy a shareable deep-link to this decoded response">Copy link</button>
+        <button type="button" id="copy-md" class="btn-ghost" title="Copy the decoded summary as Markdown for an issue or Slack">Copy as Markdown</button>
+        <span id="toast" class="toast" role="status" aria-live="polite" hidden></span>
+      </div>
+      <div class="row">
         <span class="examples-label">or try an example:</span>
         <div class="examples" id="examples" aria-label="Load an example"></div>
       </div>
@@ -73,6 +78,23 @@
 
     <section class="card" id="backoff" aria-labelledby="h-backoff">
       <h2 id="h-backoff">How to back off correctly</h2>
+      <div class="planner" id="planner">
+        <div class="planner-head">Backoff planner — full-jitter exponential backoff</div>
+        <div class="planner-inputs">
+          <label>Base delay (s)
+            <input type="number" id="planner-base" value="1" min="0" step="0.5" />
+          </label>
+          <label>Attempts
+            <input type="number" id="planner-attempts" value="5" min="1" max="12" step="1" />
+          </label>
+          <label>Cap (s)
+            <input type="number" id="planner-cap" value="60" min="1" step="1" />
+          </label>
+        </div>
+        <div class="planner-seed" id="planner-seed" hidden></div>
+        <ol class="planner-seq" id="planner-seq" aria-live="polite"></ol>
+        <p class="planner-note">Each attempt sleeps a random amount between 0 and the ceiling shown, so retries spread out instead of stampeding.</p>
+      </div>
       <ul id="backoff-ref" class="tips big-tips"></ul>
     </section>
 

@@ -223,17 +223,152 @@ export const PROVIDERS = [
     id: 'rfc',
     name: 'RFC / IETF draft',
     docs: 'https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/',
-    scheme: 'Standard RateLimit-Limit / RateLimit-Remaining / RateLimit-Reset (reset = seconds until).',
+    scheme: 'Standard RateLimit headers. Split form (RateLimit-Remaining) or the ratified combined form (RateLimit: limit=100, remaining=50, reset=60).',
     resetKind: 'relative-seconds',
     tips: [
       'The un-prefixed RateLimit-Limit / -Remaining / -Reset headers follow the IETF draft standard.',
+      'The ratified combined form packs everything into one header: RateLimit: limit=100, remaining=50, reset=60.',
       'RateLimit-Reset here is the number of SECONDS until the window resets (relative).',
-      'RateLimit-Limit may carry a policy quota list like "100, 100;w=60" describing the window.',
+      'RateLimit-Policy carries the quota list like "100;w=60" — 100 requests per 60-second window.',
     ],
     signals: (m) => {
       let s = 0;
       if ('ratelimit-limit' in m || 'ratelimit-remaining' in m || 'ratelimit-reset' in m) s += 0.7;
+      if ('ratelimit' in m && /(?:^|[\s,;])(?:limit|remaining|reset)\s*=/.test(m['ratelimit'] || '')) s += 0.8;
       if ('ratelimit-policy' in m) s += 0.3;
+      return s;
+    },
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic (Claude)',
+    docs: 'https://docs.anthropic.com/en/api/rate-limits',
+    scheme: 'Multiple independent buckets (requests, input-tokens, output-tokens); reset is an RFC 3339 timestamp per bucket.',
+    resetKind: 'mixed',
+    tips: [
+      'Anthropic exposes separate buckets: anthropic-ratelimit-requests-*, -input-tokens-*, -output-tokens-*, and a combined -tokens-*.',
+      'Each *-reset header is an absolute RFC 3339 (ISO 8601) timestamp, not a countdown or duration.',
+      'Long outputs drain the output-token bucket fastest — watch anthropic-ratelimit-output-tokens-remaining.',
+      'On 429 honor retry-after (seconds); tier upgrades raise all buckets together.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      for (const k of Object.keys(m)) if (k.startsWith('anthropic-ratelimit-')) { s += 0.9; break; }
+      if ('anthropic-organization-id' in m || 'request-id' in m && /^req_/.test(m['request-id'] || '')) s += 0.2;
+      return s;
+    },
+  },
+  {
+    id: 'aws',
+    name: 'AWS API Gateway',
+    docs: 'https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html',
+    scheme: 'Token-bucket throttling (steady-state rate + burst). 429 returns no X-RateLimit-* — you get a Throttling/LimitExceeded error.',
+    resetKind: 'retry-after',
+    tips: [
+      'API Gateway throttles with a token bucket: a steady-state rate plus a burst allowance — there is no remaining-count header.',
+      'A throttled request returns 429 with "Too Many Requests" and an x-amzn-RequestId / x-amzn-ErrorType you should log.',
+      'Account, stage, and per-method throttling stack — the tightest applicable limit wins.',
+      'Retry with exponential backoff and jitter; the AWS SDKs do this for you by default.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if ('x-amzn-requestid' in m || 'x-amzn-errortype' in m || 'x-amz-apigw-id' in m) s += 0.85;
+      if ('x-amzn-trace-id' in m) s += 0.2;
+      return s;
+    },
+  },
+  {
+    id: 'vercel',
+    name: 'Vercel',
+    docs: 'https://vercel.com/docs/errors/rate-limits',
+    scheme: 'Platform + REST API limits; 429 returns Retry-After and x-ratelimit-* on the REST API.',
+    resetKind: 'mixed',
+    tips: [
+      'The Vercel REST API sends x-ratelimit-limit / -remaining / -reset (reset is an epoch-seconds timestamp).',
+      'Edge/platform 429s carry Retry-After and an x-vercel-id for support tickets.',
+      'Deployment and build actions have separate, lower limits than read endpoints.',
+      'Honor Retry-After exactly; the x-vercel-id identifies the specific edge request.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if ('x-vercel-id' in m || 'x-vercel-cache' in m) s += 0.8;
+      if (/vercel/i.test(m['server'] || '')) s += 0.4;
+      return s;
+    },
+  },
+  {
+    id: 'notion',
+    name: 'Notion',
+    docs: 'https://developers.notion.com/reference/request-limits',
+    scheme: 'Average ~3 requests/second per integration; 429 returns Retry-After (seconds).',
+    resetKind: 'retry-after',
+    tips: [
+      'Notion averages roughly 3 requests per second per integration — bursts above that get 429ed.',
+      'On 429 read Retry-After (seconds) and sleep exactly that long before retrying.',
+      'There are no X-RateLimit-* headers on success — you only learn the limit by tripping it.',
+      'Large payloads and property/block size caps are separate from the rate limit.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if ('x-notion-request-id' in m) s += 0.85;
+      if (/notion/i.test(m['server'] || '')) s += 0.4;
+      return s;
+    },
+  },
+  {
+    id: 'airtable',
+    name: 'Airtable',
+    docs: 'https://airtable.com/developers/web/api/rate-limits',
+    scheme: '5 requests/second per base; a 429 triggers a mandatory 30-second cooldown.',
+    resetKind: 'retry-after',
+    tips: [
+      'Airtable caps at 5 requests per second per base — exceed it and you get a 429.',
+      'After a 429 you must wait 30 seconds before that base will accept requests again.',
+      'There are no remaining-count headers; pace client-side to stay under 5 rps.',
+      'Batch record writes (up to 10 per request) to do more work within the same budget.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if (/airtable/i.test(m['server'] || '')) s += 0.6;
+      if ('x-airtable-request-id' in m || 'airtable-request-id' in m) s += 0.85;
+      return s;
+    },
+  },
+  {
+    id: 'firebase',
+    name: 'Firebase / Google APIs',
+    docs: 'https://firebase.google.com/docs/firestore/quotas',
+    scheme: 'Per-project quotas measured per minute/day; 429 RESOURCE_EXHAUSTED, backed by Google API quota headers.',
+    resetKind: 'retry-after',
+    tips: [
+      'Google/Firebase report throttling as 429 RESOURCE_EXHAUSTED with a status in the JSON body.',
+      'Quotas are per-project and per-minute/per-day — check the Google Cloud console quota page, not a header.',
+      'x-ratelimit-* is not standard here; some Google APIs send x-ratelimit-limit on quota-metered endpoints.',
+      'Retry RESOURCE_EXHAUSTED with exponential backoff; request a quota increase for sustained load.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if (/(?:esf|scaffolding on hfe|gse|gws)/i.test(m['server'] || '') || /google/i.test(m['server'] || '')) s += 0.6;
+      if ('x-guploader-uploadid' in m || 'x-goog-api-client' in m) s += 0.4;
+      return s;
+    },
+  },
+  {
+    id: 'gitlab',
+    name: 'GitLab',
+    docs: 'https://docs.gitlab.com/ee/user/gitlab_com/#gitlabcom-specific-rate-limits',
+    scheme: 'Standard RateLimit-* headers; reset is an absolute UNIX timestamp (seconds).',
+    resetKind: 'epoch-s',
+    tips: [
+      'GitLab sends RateLimit-Limit / -Remaining / -Reset plus RateLimit-Observed and RateLimit-ResetTime.',
+      'RateLimit-Reset is an absolute UNIX timestamp (seconds); RateLimit-ResetTime is the same as an HTTP date.',
+      'gitlab.com authenticated API allows ~2,000 requests/minute per user; unauthenticated is far lower.',
+      'On 429 honor Retry-After; raw/blob and search endpoints have their own tighter limits.',
+    ],
+    signals: (m) => {
+      let s = 0;
+      if ('ratelimit-observed' in m || 'ratelimit-resettime' in m) s += 0.85;
+      if ('gitlab-lb' in m || 'x-gitlab-meta' in m) s += 0.4;
       return s;
     },
   },

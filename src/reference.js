@@ -38,6 +38,12 @@ export const HEADERS = [
     means:
       'Describes the quota policy, e.g. "100;w=60" meaning 100 requests per 60-second window. Informational; pairs with the un-prefixed RateLimit-* headers.',
   },
+  {
+    name: 'RateLimit (combined)',
+    aka: 'IETF ratified combined form',
+    means:
+      'The single-header form of the standard: "RateLimit: limit=100, remaining=50, reset=60" packs limit, remaining, and reset into one comma-separated value. RateViz splits it back into a bucket automatically.',
+  },
 ];
 
 export const RESET_FORMATS = [
@@ -90,4 +96,59 @@ export const BACKOFF_TIPS = [
 export function backoffCeiling(base, attempt, cap = 60) {
   if (!(base > 0) || attempt < 0) return 0;
   return Math.min(cap, base * Math.pow(2, attempt));
+}
+
+/**
+ * Build the full-jitter backoff sequence for `attempts` retries as an array of
+ * { attempt, ceiling } where ceiling is the max sleep for that attempt. Pure and
+ * testable; the UI renders it into the planner card.
+ */
+export function backoffSequence(base, attempts, cap = 60) {
+  const out = [];
+  const n = Math.max(0, Math.min(20, Math.floor(attempts) || 0));
+  for (let i = 0; i < n; i++) out.push({ attempt: i + 1, ceiling: backoffCeiling(base, i, cap) });
+  return out;
+}
+
+/**
+ * Render a decoded analysis as a paste-ready Markdown block for issues/Slack.
+ * Pure: takes the analyze() result (and an optional relative-time formatter) and
+ * returns a string. No DOM, so it is unit-testable.
+ */
+export function toMarkdown(a, formatRel = (s) => (s == null ? '—' : s + 's')) {
+  if (!a || !a.hasAnyRateLimitData) {
+    return '**RateViz** — no rate-limit headers found in the pasted response.';
+  }
+  const lines = [];
+  lines.push('**RateViz decode**');
+  const statusBits = [];
+  if (a.status) statusBits.push(`HTTP ${a.status}${a.statusText ? ' ' + a.statusText : ''}`);
+  statusBits.push(a.rateLimited ? 'rate limited' : 'within limits');
+  lines.push('- Status: ' + statusBits.join(' · '));
+
+  if (Array.isArray(a.buckets) && a.buckets.length) {
+    lines.push('- Buckets:');
+    for (const b of a.buckets) {
+      const frac =
+        b.remaining != null && b.limit != null
+          ? `${b.remaining}/${b.limit} remaining`
+          : b.used != null && b.limit != null
+          ? `${b.used}/${b.limit} used`
+          : 'no counts';
+      const pct = b.percentRemaining != null ? ` (${Math.round(b.percentRemaining)}% left)` : '';
+      const reset = b.reset && b.reset.secondsUntil != null ? `, resets ${formatRel(b.reset.secondsUntil)}` : '';
+      lines.push(`  - \`${b.name}\`: ${frac}${pct}${reset}`);
+    }
+  } else {
+    if (a.limit != null) lines.push(`- Limit: ${a.limit}`);
+    if (a.remaining != null) lines.push(`- Remaining: ${a.remaining}`);
+  }
+  if (a.retryAfter && a.retryAfter.present) {
+    lines.push(`- Retry-After: ${a.retryAfter.secondsUntil != null ? formatRel(a.retryAfter.secondsUntil) : a.retryAfter.kind}`);
+  }
+  if (Array.isArray(a.warnings) && a.warnings.length) {
+    lines.push('- Warnings:');
+    for (const w of a.warnings) lines.push(`  - ${w}`);
+  }
+  return lines.join('\n');
 }

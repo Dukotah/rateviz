@@ -1,6 +1,6 @@
 {
   "name": "rateviz",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "API rate limit header visualizer — paste any response and decode every X-RateLimit-*, RateLimit-* and Retry-After header into a live dashboard with usage, remaining calls, reset countdown, and provider-specific tips.",
   "type": "module",
   "license": "MIT",

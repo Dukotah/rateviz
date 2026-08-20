@@ -5,6 +5,10 @@ import {
   toInt,
   toNum,
   parseDuration,
+  parseComposite,
+  parseCombinedRateLimit,
+  parsePolicy,
+  buildBuckets,
   interpretReset,
   interpretRetryAfter,
   analyze,
@@ -360,4 +364,168 @@ test('analyze on empty input reports no data and does not throw', () => {
   assert.equal(a.hasAnyRateLimitData, false);
   assert.equal(a.headerCount, 0);
   assert.deepEqual(a.warnings, []);
+});
+
+// ── v1.1: composite "used/size" parsing ──────────────────────────────────────
+
+test('parseComposite splits "39/40" into used/limit/remaining', () => {
+  const c = parseComposite('39/40');
+  assert.deepEqual(c, { used: 39, limit: 40, remaining: 1 });
+});
+
+test('parseComposite tolerates whitespace and fractional cost values', () => {
+  assert.deepEqual(parseComposite(' 900 / 1000 '), { used: 900, limit: 1000, remaining: 100 });
+  assert.deepEqual(parseComposite('12.5/40'), { used: 12.5, limit: 40, remaining: 27.5 });
+});
+
+test('parseComposite rejects non-slash values', () => {
+  assert.equal(parseComposite('40'), null);
+  assert.equal(parseComposite('a/b'), null);
+  assert.equal(parseComposite(null), null);
+  assert.equal(parseComposite('1/2/3'), null);
+});
+
+// ── v1.1: combined IETF single-header form ────────────────────────────────────
+
+test('parseCombinedRateLimit parses "limit=100, remaining=50, reset=60"', () => {
+  const c = parseCombinedRateLimit('limit=100, remaining=50, reset=60');
+  assert.deepEqual(c, { limit: '100', remaining: '50', reset: '60' });
+});
+
+test('parseCombinedRateLimit tolerates quotes, spacing and ordering', () => {
+  const c = parseCombinedRateLimit('remaining="0" ; limit="1000"');
+  assert.equal(c.limit, '1000');
+  assert.equal(c.remaining, '0');
+});
+
+test('parseCombinedRateLimit returns null when it carries no known keys', () => {
+  assert.equal(parseCombinedRateLimit('foo=bar'), null);
+  assert.equal(parseCombinedRateLimit('100'), null);
+  assert.equal(parseCombinedRateLimit(null), null);
+});
+
+test('parsePolicy extracts quota and window from "100;w=60"', () => {
+  assert.deepEqual(parsePolicy('100;w=60'), { quota: 100, window: 60 });
+});
+
+test('parsePolicy handles a comma list and picks a windowed policy', () => {
+  const p = parsePolicy('100, 100;w=60');
+  assert.equal(p.window, 60);
+});
+
+test('parsePolicy returns null on empty', () => {
+  assert.equal(parsePolicy(''), null);
+  assert.equal(parsePolicy(null), null);
+});
+
+// ── v1.1: multi-bucket rendering ──────────────────────────────────────────────
+
+test('buildBuckets returns both OpenAI buckets, each with its own percentage', () => {
+  const map = parseHeaders(`x-ratelimit-limit-requests: 3500
+x-ratelimit-remaining-requests: 3480
+x-ratelimit-reset-requests: 1s
+x-ratelimit-limit-tokens: 90000
+x-ratelimit-remaining-tokens: 1200
+x-ratelimit-reset-tokens: 6m0s`).map;
+  const buckets = buildBuckets(map, NOW);
+  assert.equal(buckets.length, 2);
+  const req = buckets.find((b) => b.name === 'requests');
+  const tok = buckets.find((b) => b.name === 'tokens');
+  assert.equal(req.remaining, 3480);
+  assert.equal(tok.remaining, 1200);
+  assert.ok(req.percentRemaining > 98);
+  assert.ok(tok.percentRemaining < 5);
+});
+
+test('analyze summary reflects the WORST bucket (OpenAI token bucket about to 429)', () => {
+  // Regression for the biggest gap: the requests bucket is a healthy 3480/3500,
+  // but the token bucket at 1200/90000 is the one about to 429 you.
+  const a = analyze(`x-ratelimit-limit-requests: 3500
+x-ratelimit-remaining-requests: 3480
+x-ratelimit-reset-requests: 1s
+x-ratelimit-limit-tokens: 90000
+x-ratelimit-remaining-tokens: 1200
+x-ratelimit-reset-tokens: 6m0s`, NOW);
+  assert.equal(a.multiBucket, true);
+  assert.equal(a.buckets.length, 2);
+  // Summary must be the token bucket, NOT the healthy request bucket.
+  assert.equal(a.limit, 90000);
+  assert.equal(a.remaining, 1200);
+  assert.ok(a.percentRemaining < 5);
+  assert.ok(a.warnings.some((w) => /tokens.*bucket/i.test(w)));
+});
+
+test('single-bucket OpenAI request headers stay back-compatible', () => {
+  const a = analyze('x-ratelimit-limit-requests: 3500\nx-ratelimit-remaining-requests: 3480\nx-ratelimit-reset-requests: 6m0s', NOW);
+  assert.equal(a.limit, 3500);
+  assert.equal(a.remaining, 3480);
+  assert.equal(a.reset.kind, 'duration');
+  assert.equal(a.reset.secondsUntil, 360);
+});
+
+test('analyze splits Shopify composite into a full dashboard (was blank)', () => {
+  // Regression: "39/40" used to leave limit/remaining/used all null.
+  const a = analyze('x-shopify-shop-api-call-limit: 39/40', NOW);
+  assert.equal(a.hasAnyRateLimitData, true);
+  assert.equal(a.limit, 40);
+  assert.equal(a.remaining, 1);
+  assert.equal(a.used, 39);
+  assert.equal(a.buckets.length, 1);
+  assert.equal(a.buckets[0].name, 'REST call bucket');
+});
+
+test('analyze parses combined IETF single RateLimit header', () => {
+  const a = analyze('RateLimit: limit=100, remaining=50, reset=60', NOW);
+  assert.equal(a.limit, 100);
+  assert.equal(a.remaining, 50);
+  assert.equal(a.reset.kind, 'relative-seconds');
+  assert.equal(a.reset.secondsUntil, 60);
+  assert.equal(a.buckets[0].name, 'RateLimit');
+});
+
+test('analyze parses Anthropic prefixed multi-bucket families incl output-tokens', () => {
+  const a = analyze(`anthropic-ratelimit-requests-limit: 1000
+anthropic-ratelimit-requests-remaining: 998
+anthropic-ratelimit-input-tokens-limit: 80000
+anthropic-ratelimit-input-tokens-remaining: 79000
+anthropic-ratelimit-output-tokens-limit: 16000
+anthropic-ratelimit-output-tokens-remaining: 300
+anthropic-ratelimit-tokens-reset: 2099-01-01T00:01:00Z`, NOW);
+  const names = a.buckets.map((b) => b.name);
+  assert.ok(names.includes('requests'));
+  assert.ok(names.includes('input-tokens'));
+  assert.ok(names.includes('output-tokens'));
+  // no empty orphan bucket from the shared -reset header
+  assert.ok(!a.buckets.some((b) => b.limit == null && b.remaining == null && b.used == null));
+  // worst bucket is output-tokens (300/16000)
+  assert.equal(a.remaining, 300);
+  assert.equal(a.limit, 16000);
+});
+
+test('multi-bucket rateLimited fires when any bucket is exhausted', () => {
+  const a = analyze('x-ratelimit-limit-requests: 100\nx-ratelimit-remaining-requests: 40\nx-ratelimit-limit-tokens: 5000\nx-ratelimit-remaining-tokens: 0', NOW);
+  assert.equal(a.rateLimited, true);
+  assert.ok(a.warnings.some((w) => /tokens.*exhausted/i.test(w)));
+});
+
+// ── v1.1: reset uncertainty surfacing ─────────────────────────────────────────
+
+test('interpretReset flags epoch-seconds as ambiguous with an alternate reading', () => {
+  const r = interpretReset('1704067260', NOW);
+  assert.equal(r.kind, 'epoch-s');
+  assert.equal(r.ambiguous, true);
+  assert.equal(r.raw, '1704067260');
+  assert.ok(r.alt && r.alt.kind === 'relative-seconds');
+  assert.ok(r.note && /epoch/i.test(r.note));
+});
+
+test('interpretReset notes a stale pre-2005 epoch value', () => {
+  const r = interpretReset('1000000000', NOW); // 2001-09
+  assert.ok(/2005|stale|bogus/i.test(r.note || ''));
+});
+
+test('interpretReset relative seconds are not marked ambiguous', () => {
+  const r = interpretReset('240', NOW);
+  assert.equal(r.ambiguous, false);
+  assert.equal(r.raw, '240');
 });

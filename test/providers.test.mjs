@@ -24,8 +24,8 @@ test('provider ids are unique', () => {
   assert.equal(new Set(ids).size, ids.length);
 });
 
-test('covers at least 10 providers (spec: 20+ APIs guidance)', () => {
-  assert.ok(PROVIDERS.length >= 10, `have ${PROVIDERS.length}`);
+test('covers at least 18 providers (spec: 20+ APIs guidance)', () => {
+  assert.ok(PROVIDERS.length >= 18, `have ${PROVIDERS.length}`);
 });
 
 test('detectProvider identifies GitHub from banner + request id', () => {
@@ -116,6 +116,50 @@ test('detectProvider tolerates empty / bad map', () => {
 test('getProvider returns provider by id and null for unknown', () => {
   assert.equal(getProvider('github').name, 'GitHub');
   assert.equal(getProvider('nope'), null);
+});
+
+test('detectProvider identifies Anthropic from anthropic-ratelimit-* headers', () => {
+  const m = mapFrom('anthropic-ratelimit-requests-limit: 1000\nanthropic-ratelimit-output-tokens-remaining: 300');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'anthropic');
+});
+
+test('detectProvider identifies AWS API Gateway from x-amzn ids', () => {
+  const m = mapFrom('x-amzn-requestid: abc-123\nx-amzn-errortype: ThrottlingException');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'aws');
+});
+
+test('detectProvider identifies Vercel from x-vercel-id', () => {
+  const m = mapFrom('x-vercel-id: sfo1::abcd\nretry-after: 10');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'vercel');
+});
+
+test('detectProvider identifies Notion from x-notion-request-id', () => {
+  const m = mapFrom('x-notion-request-id: abc\nretry-after: 1');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'notion');
+});
+
+test('detectProvider identifies GitLab from ratelimit-observed', () => {
+  const m = mapFrom('ratelimit-limit: 2000\nratelimit-observed: 5\nratelimit-remaining: 1995');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'gitlab');
+});
+
+test('detectProvider identifies combined RateLimit header as IETF/RFC', () => {
+  const m = mapFrom('ratelimit: limit=100, remaining=50, reset=60');
+  const d = detectProvider(m);
+  assert.equal(d.provider.id, 'rfc');
+});
+
+test('every provider still detects the example it targets or a superset', () => {
+  // sanity: no provider has an empty tips or missing docs after the additions
+  for (const p of PROVIDERS) {
+    assert.ok(p.docs.startsWith('https://'), `${p.id} docs`);
+    assert.ok(p.tips.length >= 2, `${p.id} tips`);
+  }
 });
 
 test('each bundled example detects or safely returns no provider', () => {

@@ -134,6 +134,62 @@ textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3
 .bar-fill.warn { background: linear-gradient(90deg, #bb8009, var(--amber)); }
 .bar-fill.bad  { background: linear-gradient(90deg, #cf3730, var(--red)); }
 
+/* ── Per-bucket quota cards ─────────────────────────────────────────────── */
+.buckets { display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+.bucket { }
+.bucket-left { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.bucket-name {
+  font-family: var(--mono); font-size: 0.72rem; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  background: var(--bg-alt); border: 1px solid var(--border);
+  color: var(--text); border-radius: 5px; padding: 1px 7px;
+}
+.bucket-frac { color: var(--text-dim); }
+
+.stat-note {
+  font-size: 0.72rem; color: var(--amber); margin-top: 6px;
+  border-top: 1px dashed rgba(210,153,34,0.35); padding-top: 5px;
+}
+
+/* ── Toast ──────────────────────────────────────────────────────────────── */
+.toast {
+  font-size: 0.8rem; color: var(--green);
+  background: rgba(63,185,80,0.1); border: 1px solid rgba(63,185,80,0.35);
+  border-radius: 6px; padding: 4px 10px;
+}
+
+/* ── Backoff planner ────────────────────────────────────────────────────── */
+.planner {
+  background: var(--bg-inset); border: 1px solid var(--border-soft);
+  border-radius: 9px; padding: 15px 16px; margin-bottom: 16px;
+}
+.planner-head { font-weight: 600; font-size: 0.92rem; margin-bottom: 12px; }
+.planner-inputs { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+.planner-inputs label {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint);
+}
+.planner-inputs input {
+  width: 90px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+  font-family: var(--mono); font-size: 0.86rem;
+}
+.planner-inputs input:focus { outline: none; border-color: var(--accent); }
+.planner-seed {
+  font-size: 0.8rem; color: var(--accent);
+  background: rgba(88,166,255,0.08); border: 1px solid rgba(88,166,255,0.3);
+  border-radius: 6px; padding: 6px 10px; margin-bottom: 10px;
+}
+.planner-seq { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.planner-seq li {
+  display: flex; flex-direction: column; gap: 2px;
+  background: var(--bg-alt); border: 1px solid var(--border-soft);
+  border-radius: 7px; padding: 7px 11px; min-width: 96px;
+}
+.planner-att { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-faint); }
+.planner-ceil { font-family: var(--mono); font-size: 0.85rem; color: var(--text); font-variant-numeric: tabular-nums; }
+.planner-note { color: var(--text-faint); font-size: 0.78rem; margin: 10px 0 0; }
+
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .stat {
   background: var(--bg-inset); border: 1px solid var(--border-soft);

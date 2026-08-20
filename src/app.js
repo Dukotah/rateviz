@@ -4,7 +4,7 @@
 
 import { analyze, formatRelative } from './parse.js';
 import { detectProvider, PROVIDERS, getProvider } from './providers.js';
-import { HEADERS, RESET_FORMATS, BACKOFF_TIPS } from './reference.js';
+import { HEADERS, RESET_FORMATS, BACKOFF_TIPS, backoffSequence, toMarkdown } from './reference.js';
 import { EXAMPLES } from '../data/examples.js';
 
 const $ = (id) => document.getElementById(id);
@@ -59,6 +59,34 @@ function statCard(label, value, sub, tone) {
   return c;
 }
 
+// One bucket = a labeled quota bar + its own remaining/limit/used line.
+function bucketCard(b, multi) {
+  const wrap = el('div', 'bucket');
+  const top = el('div', 'quota-top');
+  const left = el('span', 'bucket-left');
+  if (multi) left.appendChild(el('span', 'bucket-name', b.name));
+  const frac =
+    b.remaining != null && b.limit != null
+      ? `${fmt(b.remaining)} of ${fmt(b.limit)} left`
+      : b.used != null && b.limit != null
+      ? `${fmt(b.used)} used of ${fmt(b.limit)}`
+      : 'no counts reported';
+  left.appendChild(el('span', 'bucket-frac', frac));
+  top.appendChild(left);
+  if (b.percentRemaining != null) {
+    top.appendChild(el('span', 'quota-pct', `${Math.round(b.percentRemaining)}% left`));
+  }
+  wrap.appendChild(top);
+  if (b.percentUsed != null) {
+    const track = el('div', 'bar-track');
+    const fill = el('div', 'bar-fill ' + barTone(b.percentRemaining));
+    fill.style.width = clampPct(b.percentUsed) + '%';
+    track.appendChild(fill);
+    wrap.appendChild(track);
+  }
+  return wrap;
+}
+
 function render(a) {
   const out = $('dashboard');
   out.textContent = '';
@@ -90,39 +118,29 @@ function render(a) {
   banner.appendChild(bsub);
   out.appendChild(banner);
 
-  // Quota bar
-  if (a.percentUsed != null) {
-    const wrap = el('div', 'quota');
-    const top = el('div', 'quota-top');
-    top.appendChild(el('span', null, `${fmt(a.used)} used of ${fmt(a.limit)}`));
-    top.appendChild(el('span', 'quota-pct', `${Math.round(a.percentRemaining)}% left`));
-    wrap.appendChild(top);
-    const track = el('div', 'bar-track');
-    const fill = el('div', 'bar-fill ' + barTone(a.percentRemaining));
-    fill.style.width = clampPct(a.percentUsed) + '%';
-    track.appendChild(fill);
-    wrap.appendChild(track);
-    out.appendChild(wrap);
+  // One quota-bar card per named bucket, each tone-colored independently so a
+  // healthy request bucket never masks a near-empty token bucket.
+  const buckets = a.buckets && a.buckets.length ? a.buckets : [];
+  if (buckets.length) {
+    const list = el('div', 'buckets');
+    const multi = buckets.length > 1;
+    for (const b of buckets) {
+      list.appendChild(bucketCard(b, multi));
+    }
+    out.appendChild(list);
   }
 
-  // Stat grid
+  // Reset + Retry-After stat cards (top-level / worst bucket).
   const grid = el('div', 'stat-grid');
-  grid.appendChild(statCard('Limit', fmt(a.limit), a.limitHeader || 'not reported'));
-  grid.appendChild(
-    statCard(
-      'Remaining',
-      fmt(a.remaining),
-      a.remainingHeader || 'not reported',
-      a.remaining != null && a.limit && a.remaining / a.limit <= 0.1 ? 'warn' : null
-    )
-  );
-  grid.appendChild(statCard('Used', fmt(a.used), a.usedHeader || 'derived'));
-
   if (a.reset && a.reset.kind !== 'none') {
     const sub = a.reset.resetAtMs ? new Date(a.reset.resetAtMs).toLocaleString() : a.reset.kind;
-    grid.appendChild(
-      statCard('Window resets', formatRelative(a.reset.secondsUntil), sub, 'accent')
-    );
+    const card = statCard('Window resets', formatRelative(a.reset.secondsUntil), sub, 'accent');
+    if (a.reset.ambiguous || a.reset.note) {
+      const note = el('div', 'stat-note', a.reset.note || 'Reset encoding is ambiguous.');
+      if (a.reset.raw) note.title = 'Raw value: ' + a.reset.raw;
+      card.appendChild(note);
+    }
+    grid.appendChild(card);
   }
   if (a.retryAfter.present) {
     grid.appendChild(
@@ -134,7 +152,7 @@ function render(a) {
       )
     );
   }
-  out.appendChild(grid);
+  if (grid.childNodes.length) out.appendChild(grid);
 
   // Warnings
   if (a.warnings.length) {
@@ -203,12 +221,98 @@ function run() {
   lastAnalysis = analyze(text);
   render(lastAnalysis);
   writeHash(text);
+  seedPlannerFromAnalysis(lastAnalysis);
   const ticking = (lastAnalysis.reset && lastAnalysis.reset.secondsUntil != null) || lastAnalysis.retryAfter.present;
   if (ticking) startCountdown();
   else if (countdownTimer) {
     clearInterval(countdownTimer);
     countdownTimer = null;
   }
+}
+
+// ── Copy / share ────────────────────────────────────────────────────────────
+let toastTimer = null;
+function showToast(msg) {
+  const t = $('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    t.hidden = true;
+  }, 2200);
+}
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fall through to legacy path */
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+async function copyLink() {
+  writeHash($('input').value);
+  const ok = await copyText(location.href);
+  showToast(ok ? 'Deep link copied to clipboard' : 'Copy failed — select the URL manually');
+}
+async function copyMarkdown() {
+  const md = toMarkdown(lastAnalysis || analyze($('input').value), formatRelative);
+  const ok = await copyText(md);
+  showToast(ok ? 'Markdown copied — paste it into an issue or Slack' : 'Copy failed');
+}
+
+// ── Backoff planner ─────────────────────────────────────────────────────────
+function renderPlanner(seedSeconds) {
+  const base = Number($('planner-base').value);
+  const attempts = Number($('planner-attempts').value);
+  const cap = Number($('planner-cap').value);
+  const seq = backoffSequence(base, attempts, cap);
+  const ol = $('planner-seq');
+  ol.textContent = '';
+  for (const step of seq) {
+    const li = el('li');
+    li.appendChild(el('span', 'planner-att', `Retry ${step.attempt}`));
+    li.appendChild(el('span', 'planner-ceil', `sleep 0–${round1(step.ceiling)}s`));
+    ol.appendChild(li);
+  }
+  const seedBox = $('planner-seed');
+  if (seedSeconds != null && seedSeconds > 0) {
+    seedBox.hidden = false;
+    seedBox.textContent = `Server suggested waiting ~${Math.round(seedSeconds)}s (from Retry-After / reset) — seeded as the base delay.`;
+  } else {
+    seedBox.hidden = true;
+  }
+}
+function seedPlannerFromAnalysis(a) {
+  if (!a) return;
+  let seed = null;
+  if (a.retryAfter && a.retryAfter.present && a.retryAfter.secondsUntil != null && a.retryAfter.secondsUntil > 0) {
+    seed = a.retryAfter.secondsUntil;
+  } else if (a.reset && a.reset.secondsUntil != null && a.reset.secondsUntil > 0) {
+    seed = a.reset.secondsUntil;
+  }
+  if (seed != null) {
+    $('planner-base').value = round1(Math.min(seed, 300));
+    renderPlanner(seed);
+  }
+}
+function round1(n) {
+  return Math.round(n * 10) / 10;
 }
 
 // ── Static reference sections ───────────────────────────────────────────────
@@ -285,6 +389,12 @@ function init() {
     run();
     $('input').focus();
   });
+  $('copy-link').addEventListener('click', copyLink);
+  $('copy-md').addEventListener('click', copyMarkdown);
+  for (const id of ['planner-base', 'planner-attempts', 'planner-cap']) {
+    $(id).addEventListener('input', () => renderPlanner());
+  }
+  renderPlanner();
   run();
 }
 

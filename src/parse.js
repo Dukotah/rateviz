@@ -122,6 +122,68 @@ export function toNum(v) {
 }
 
 /**
+ * Parse a composite "used/size" value like Shopify's
+ * X-Shopify-Shop-Api-Call-Limit "39/40" (or a GraphQL cost "900/1000") into
+ * { used, limit, remaining }. Returns null if it isn't the slash form.
+ * Whitespace around the slash and fractional parts are tolerated.
+ */
+export function parseComposite(v) {
+  if (v == null) return null;
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*\/\s*(-?\d+(?:\.\d+)?)\s*$/.exec(String(v));
+  if (!m) return null;
+  const used = Number(m[1]);
+  const limit = Number(m[2]);
+  return { used, limit, remaining: limit - used };
+}
+
+/**
+ * Parse the combined IETF single-header RateLimit form, e.g.
+ *   "limit=100, remaining=50, reset=60"
+ * (draft-ietf-httpapi-ratelimit-headers combined field). Returns an object with
+ * whichever of { limit, remaining, reset } were present (as raw string values),
+ * or null if the value carries none of them.
+ */
+export function parseCombinedRateLimit(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (!s || s.indexOf('=') === -1) return null;
+  const out = {};
+  const re = /(limit|remaining|reset)\s*=\s*("?)([^",;]+)\2/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    out[m[1].toLowerCase()] = m[3].trim();
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * Parse a RateLimit-Policy quota-policy list, e.g. "100;w=60" or
+ * "100, 100;w=60" or "10;w=1;burst=1000". Returns the first policy's
+ * { quota, window } (window in seconds) or null.
+ */
+export function parsePolicy(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  // Prefer a policy that carries a window; fall back to the first quota-only one.
+  let fallback = null;
+  for (const part of s.split(',')) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const bits = seg.split(';').map((b) => b.trim());
+    const quota = toNum(bits[0]);
+    let window = null;
+    for (const b of bits.slice(1)) {
+      const wm = /^w\s*=\s*(\d+(?:\.\d+)?)$/i.exec(b);
+      if (wm) window = Number(wm[1]);
+    }
+    if (window != null) return { quota, window };
+    if (fallback == null && quota != null) fallback = { quota, window: null };
+  }
+  return fallback;
+}
+
+/**
  * Parse an OpenAI-style duration string like "1s", "6m0s", "1h30m", "300ms"
  * into seconds. Returns null if it isn't a duration.
  */
@@ -164,7 +226,7 @@ export function parseDuration(v) {
  */
 export function interpretReset(value, now = Date.now()) {
   if (value == null || String(value).trim() === '') {
-    return { kind: 'none', resetAtMs: null, secondsUntil: null };
+    return { kind: 'none', resetAtMs: null, secondsUntil: null, raw: null, ambiguous: false, note: null };
   }
   const raw = String(value).trim();
 
@@ -176,6 +238,9 @@ export function interpretReset(value, now = Date.now()) {
         kind: 'duration',
         resetAtMs: now + dur * 1000,
         secondsUntil: dur,
+        raw,
+        ambiguous: false,
+        note: null,
       };
     }
   }
@@ -187,15 +252,44 @@ export function interpretReset(value, now = Date.now()) {
     // A Unix timestamp (seconds) for any near date is ~1.7e9. A ms timestamp is ~1.7e12.
     if (num >= 1e12) {
       // milliseconds timestamp
-      return { kind: 'epoch-ms', resetAtMs: num, secondsUntil: Math.round((num - now) / 1000) };
+      const stale = num < 1.1e12; // < ~2004-08 in ms → very likely misread
+      return {
+        kind: 'epoch-ms',
+        resetAtMs: num,
+        secondsUntil: Math.round((num - now) / 1000),
+        raw,
+        ambiguous: false,
+        note: stale ? 'Interpreted as an epoch in MILLISECONDS, but the resulting date is before 2005 — double-check the unit.' : null,
+      };
     }
     if (num >= 1e9) {
-      // seconds timestamp
+      // seconds timestamp — but this is exactly the confusable zone: a value like
+      // 1.7e9 is a real timestamp, yet the same magnitude *could* be a huge relative
+      // countdown. We commit to epoch-seconds but surface the alternative.
       const ms = num * 1000;
-      return { kind: 'epoch-s', resetAtMs: ms, secondsUntil: Math.round((ms - now) / 1000) };
+      const altSeconds = num; // if this were relative-seconds instead
+      const stale = ms < 1.1e12; // resolves before ~2004 → likely not a real reset
+      return {
+        kind: 'epoch-s',
+        resetAtMs: ms,
+        secondsUntil: Math.round((ms - now) / 1000),
+        raw,
+        ambiguous: true,
+        alt: { kind: 'relative-seconds', secondsUntil: altSeconds },
+        note: stale
+          ? 'Interpreted as epoch SECONDS, but that resolves to before 2005 — this is probably a stale or bogus value.'
+          : 'Interpreted as an absolute epoch in seconds. Could theoretically be a (very large) seconds-until-reset countdown instead.',
+      };
     }
     // small number → relative seconds-until-reset
-    return { kind: 'relative-seconds', resetAtMs: now + num * 1000, secondsUntil: num };
+    return {
+      kind: 'relative-seconds',
+      resetAtMs: now + num * 1000,
+      secondsUntil: num,
+      raw,
+      ambiguous: false,
+      note: null,
+    };
   }
 
   // HTTP-date (e.g. Retry-After: Wed, 21 Oct 2026 07:28:00 GMT). Real HTTP-dates
@@ -206,11 +300,11 @@ export function interpretReset(value, now = Date.now()) {
   if (/[a-z]/i.test(raw)) {
     const parsed = Date.parse(raw);
     if (!Number.isNaN(parsed)) {
-      return { kind: 'http-date', resetAtMs: parsed, secondsUntil: Math.round((parsed - now) / 1000) };
+      return { kind: 'http-date', resetAtMs: parsed, secondsUntil: Math.round((parsed - now) / 1000), raw, ambiguous: false, note: null };
     }
   }
 
-  return { kind: 'unknown', resetAtMs: null, secondsUntil: null };
+  return { kind: 'unknown', resetAtMs: null, secondsUntil: null, raw, ambiguous: false, note: null };
 }
 
 /**
@@ -248,6 +342,180 @@ export function interpretRetryAfter(value, now = Date.now()) {
   return { present: true, secondsUntil: null, retryAtMs: null, kind: 'unknown' };
 }
 
+// Suffix families for paired/named buckets. OpenAI splits requests vs tokens;
+// the same pattern is used to name any -<suffix> bucket found.
+const BUCKET_SUFFIXES = ['requests', 'tokens', 'read', 'write', 'graphql', 'search', 'core'];
+
+function makeBucket({ name, limit, remaining, used, resetRaw }, now) {
+  let l = limit != null ? toNum(String(limit)) : null;
+  let r = remaining != null ? toNum(String(remaining)) : null;
+  let u = used != null ? toNum(String(used)) : null;
+  if (u == null && l != null && r != null) u = l - r;
+  if (r == null && l != null && u != null) r = l - u;
+
+  let percentRemaining = null;
+  let percentUsed = null;
+  if (l != null && l > 0 && r != null) {
+    percentRemaining = clamp((r / l) * 100, 0, 100);
+    percentUsed = clamp(100 - percentRemaining, 0, 100);
+  } else if (l != null && l > 0 && u != null) {
+    percentUsed = clamp((u / l) * 100, 0, 100);
+    percentRemaining = clamp(100 - percentUsed, 0, 100);
+  }
+
+  const reset = resetRaw != null ? interpretReset(resetRaw, now) : null;
+  return { name, limit: l, remaining: r, used: u, reset, percentRemaining, percentUsed };
+}
+
+/**
+ * Build an ordered array of named quota buckets from a header map. Detects:
+ *   - OpenAI-style suffixed families (x-ratelimit-*-requests / -tokens)
+ *   - Shopify composite "used/size" (x-shopify-shop-api-call-limit)
+ *   - Combined IETF single header (RateLimit: limit=..,remaining=..,reset=..)
+ *   - a single generic bucket from the classic scalar headers
+ * Each bucket is independent so the UI can render + tone-color one card each.
+ */
+export function buildBuckets(map, now = Date.now()) {
+  const buckets = [];
+
+  // 1. OpenAI-style suffixed families: x-ratelimit-<field>-<suffix>, e.g.
+  //    x-ratelimit-limit-requests / -remaining-tokens.
+  const suffixSeen = new Set();
+  for (const key of Object.keys(map)) {
+    const m = /^x-ratelimit-(limit|remaining|used|reset)-([a-z]+)$/.exec(key);
+    if (m) suffixSeen.add(m[2]);
+  }
+  const orderedSuffixes = [
+    ...BUCKET_SUFFIXES.filter((s) => suffixSeen.has(s)),
+    ...[...suffixSeen].filter((s) => !BUCKET_SUFFIXES.includes(s)),
+  ];
+  for (const suf of orderedSuffixes) {
+    buckets.push(
+      makeBucket(
+        {
+          name: suf,
+          limit: map[`x-ratelimit-limit-${suf}`],
+          remaining: map[`x-ratelimit-remaining-${suf}`],
+          used: map[`x-ratelimit-used-${suf}`],
+          resetRaw: map[`x-ratelimit-reset-${suf}`],
+        },
+        now
+      )
+    );
+  }
+
+  // 1b. Anthropic-style prefixed families: <vendor>-ratelimit-<family>-<field>,
+  //     e.g. anthropic-ratelimit-input-tokens-remaining. Family names may contain
+  //     hyphens (input-tokens, output-tokens) so we match on the trailing field.
+  const familySeen = new Map(); // family -> vendor prefix
+  for (const key of Object.keys(map)) {
+    const m = /^([a-z0-9]+)-ratelimit-(.+)-(limit|remaining|used|reset)$/.exec(key);
+    if (m && m[1] !== 'x') {
+      if (!familySeen.has(m[2])) familySeen.set(m[2], m[1]);
+    }
+  }
+  for (const [family, vendor] of familySeen) {
+    // A shared "-reset" (e.g. anthropic-ratelimit-tokens-reset) may live under a
+    // sibling family; fall back to it when this family has none of its own.
+    const resetRaw =
+      map[`${vendor}-ratelimit-${family}-reset`] != null
+        ? map[`${vendor}-ratelimit-${family}-reset`]
+        : map[`${vendor}-ratelimit-tokens-reset`];
+    buckets.push(
+      makeBucket(
+        {
+          name: family,
+          limit: map[`${vendor}-ratelimit-${family}-limit`],
+          remaining: map[`${vendor}-ratelimit-${family}-remaining`],
+          used: map[`${vendor}-ratelimit-${family}-used`],
+          resetRaw,
+        },
+        now
+      )
+    );
+  }
+
+  // 2. Shopify REST composite "used/size".
+  const shopComposite = parseComposite(map['x-shopify-shop-api-call-limit']);
+  if (shopComposite) {
+    buckets.push(
+      makeBucket(
+        { name: 'REST call bucket', limit: shopComposite.limit, remaining: shopComposite.remaining, used: shopComposite.used, resetRaw: null },
+        now
+      )
+    );
+  }
+  // Shopify GraphQL cost, also a composite in a custom header if pasted.
+  const gqlComposite = parseComposite(map['x-shopify-api-call-limit']);
+  if (gqlComposite && !shopComposite) {
+    buckets.push(
+      makeBucket({ name: 'GraphQL cost', limit: gqlComposite.limit, remaining: gqlComposite.remaining, used: gqlComposite.used, resetRaw: null }, now)
+    );
+  }
+
+  // 3. Combined IETF single header form.
+  const combined = parseCombinedRateLimit(map['ratelimit']);
+  if (combined) {
+    buckets.push(
+      makeBucket({ name: 'RateLimit', limit: combined.limit, remaining: combined.remaining, used: null, resetRaw: combined.reset }, now)
+    );
+  }
+
+  // 4. Classic single scalar bucket (only if nothing scalar was consumed above
+  //    already and the plain headers exist).
+  const limitH = firstPresent(map, LIMIT_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
+  const remainingH = firstPresent(map, REMAINING_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
+  const resetH = firstPresent(map, RESET_NAMES.filter((n) => !/-requests$|-tokens$/.test(n)));
+  const usedH = firstPresent(map, USED_NAMES);
+  if (limitH || remainingH || usedH || resetH) {
+    buckets.push(
+      makeBucket(
+        {
+          name: 'requests',
+          limit: limitH ? limitH.value : null,
+          remaining: remainingH ? remainingH.value : null,
+          used: usedH ? usedH.value : null,
+          resetRaw: resetH ? resetH.value : null,
+        },
+        now
+      )
+    );
+  }
+
+  // Drop orphan buckets that carry no quota numbers at all (e.g. a lone shared
+  // "-reset" header that isn't paired with its own limit/remaining/used). We keep
+  // its reset by donating it to any sibling that lacks one.
+  const orphans = buckets.filter((b) => b.limit == null && b.remaining == null && b.used == null);
+  const real = buckets.filter((b) => !(b.limit == null && b.remaining == null && b.used == null));
+  for (const o of orphans) {
+    if (!o.reset) continue;
+    for (const b of real) {
+      if (!b.reset || b.reset.kind === 'none') {
+        b.reset = o.reset;
+      }
+    }
+  }
+
+  return real.length ? real : buckets;
+}
+
+// Pick the "tightest" (worst) bucket: lowest percentRemaining wins; buckets with
+// a known percentage rank ahead of those without.
+function worstBucket(buckets) {
+  let worst = null;
+  for (const b of buckets) {
+    if (worst == null) {
+      worst = b;
+      continue;
+    }
+    const bp = b.percentRemaining;
+    const wp = worst.percentRemaining;
+    if (bp == null) continue;
+    if (wp == null || bp < wp) worst = b;
+  }
+  return worst;
+}
+
 /**
  * The main analysis entry point. Given raw pasted text, produce a structured
  * summary of the rate-limit state.
@@ -260,29 +528,45 @@ export function analyze(text, now = Date.now()) {
   const parsed = parseHeaders(text);
   const map = parsed.map;
 
+  const buckets = buildBuckets(map, now);
+
   const limitH = firstPresent(map, LIMIT_NAMES);
   const remainingH = firstPresent(map, REMAINING_NAMES);
   const resetH = firstPresent(map, RESET_NAMES);
   const usedH = firstPresent(map, USED_NAMES);
 
+  // Back-compat top-level summary: drive it off the *worst* bucket so single-value
+  // consumers and the banner reflect the bucket actually about to 429 you, not a
+  // healthy sibling. Fall back to the classic firstPresent scalars when no bucket
+  // carried the field (keeps existing single-bucket tests/deep-links unchanged).
+  const worst = worstBucket(buckets);
+
   // Use toNum (not toInt): some providers report fractional quota values —
   // e.g. Reddit sends x-ratelimit-remaining like "297.0".
-  const limit = limitH ? toNum(limitH.value) : null;
-  const remaining = remainingH ? toNum(remainingH.value) : null;
-  let used = usedH ? toNum(usedH.value) : null;
+  let limit = worst && worst.limit != null ? worst.limit : limitH ? toNum(limitH.value) : null;
+  let remaining = worst && worst.remaining != null ? worst.remaining : remainingH ? toNum(remainingH.value) : null;
+  let used = worst && worst.used != null ? worst.used : usedH ? toNum(usedH.value) : null;
 
   // Derive used from limit-remaining if not explicitly present.
   if (used == null && limit != null && remaining != null) {
     used = limit - remaining;
   }
 
-  const reset = resetH ? interpretReset(resetH.value, now) : null;
+  const reset =
+    worst && worst.reset && worst.reset.kind !== 'none'
+      ? worst.reset
+      : resetH
+      ? interpretReset(resetH.value, now)
+      : null;
   const retryAfter = interpretRetryAfter(map['retry-after'], now);
 
   // Percentage remaining (guard against divide-by-zero / bad data).
   let percentRemaining = null;
   let percentUsed = null;
-  if (limit != null && limit > 0 && remaining != null) {
+  if (worst && worst.percentRemaining != null) {
+    percentRemaining = worst.percentRemaining;
+    percentUsed = worst.percentUsed;
+  } else if (limit != null && limit > 0 && remaining != null) {
     percentRemaining = clamp((remaining / limit) * 100, 0, 100);
     percentUsed = clamp(100 - percentRemaining, 0, 100);
   } else if (limit != null && limit > 0 && used != null) {
@@ -293,16 +577,19 @@ export function analyze(text, now = Date.now()) {
   const rateLimited =
     parsed.status === 429 ||
     retryAfter.present ||
-    (remaining != null && remaining <= 0 && limit != null);
+    (remaining != null && remaining <= 0 && limit != null) ||
+    buckets.some((b) => b.limit != null && b.remaining != null && b.remaining <= 0);
 
   const hasAnyRateLimitData =
-    limit != null || remaining != null || reset != null || used != null || retryAfter.present;
+    limit != null || remaining != null || reset != null || used != null || retryAfter.present || buckets.length > 0;
 
   return {
     status: parsed.status,
     statusText: parsed.statusText,
     headers: parsed.headers,
     headerCount: parsed.headers.length,
+    buckets,
+    multiBucket: buckets.length > 1,
     limit,
     remaining,
     used,
@@ -316,7 +603,7 @@ export function analyze(text, now = Date.now()) {
     percentUsed,
     rateLimited,
     hasAnyRateLimitData,
-    warnings: buildWarnings({ limit, remaining, used, reset, retryAfter, status: parsed.status }),
+    warnings: buildWarnings({ limit, remaining, used, reset, retryAfter, status: parsed.status, buckets }),
   };
 }
 
@@ -324,7 +611,7 @@ function clamp(n, lo, hi) {
   return Math.max(lo, Math.min(hi, n));
 }
 
-function buildWarnings({ limit, remaining, used, reset, retryAfter, status }) {
+function buildWarnings({ limit, remaining, used, reset, retryAfter, status, buckets }) {
   const w = [];
   if (status === 429 && !retryAfter.present) {
     w.push('Got a 429 but no Retry-After header — back off with exponential jitter instead of guessing.');
@@ -341,7 +628,24 @@ function buildWarnings({ limit, remaining, used, reset, retryAfter, status }) {
   if (remaining != null && limit != null && limit > 0 && remaining / limit <= 0.1 && remaining > 0) {
     w.push('Under 10% of your quota remains. Start throttling before you hit the wall.');
   }
+  // Multi-bucket: call out a sibling bucket that is the real bottleneck, so a
+  // healthy request bucket does not hide a near-empty token bucket.
+  if (Array.isArray(buckets) && buckets.length > 1) {
+    for (const b of buckets) {
+      if (b.percentRemaining != null && b.percentRemaining <= 10 && b.remaining > 0) {
+        w.push(`The "${b.name}" bucket is under 10% (${fmtBucketFrac(b)}) — it will 429 you before the others do.`);
+      } else if (b.remaining != null && b.limit != null && b.remaining <= 0) {
+        w.push(`The "${b.name}" bucket is exhausted (${fmtBucketFrac(b)}). Requests will 429 until it resets.`);
+      }
+    }
+  }
   return w;
+}
+
+function fmtBucketFrac(b) {
+  if (b.remaining != null && b.limit != null) return `${b.remaining}/${b.limit}`;
+  if (b.used != null && b.limit != null) return `${b.used}/${b.limit} used`;
+  return b.name;
 }
 
 /**

@@ -89,6 +89,27 @@ ratelimit-reset: 30
 ratelimit-policy: 100;w=60`,
   },
   {
+    id: 'rfc-combined',
+    label: 'IETF — combined single RateLimit header',
+    text: `HTTP/1.1 200 OK
+ratelimit: limit=100, remaining=50, reset=60
+ratelimit-policy: 100;w=60`,
+  },
+  {
+    id: 'anthropic-tokens',
+    label: 'Anthropic — output tokens nearly empty',
+    text: `HTTP/1.1 200 OK
+request-id: req_011CQ...
+anthropic-organization-id: org-xyz
+anthropic-ratelimit-requests-limit: 1000
+anthropic-ratelimit-requests-remaining: 998
+anthropic-ratelimit-input-tokens-limit: 80000
+anthropic-ratelimit-input-tokens-remaining: 79000
+anthropic-ratelimit-output-tokens-limit: 16000
+anthropic-ratelimit-output-tokens-remaining: 300
+anthropic-ratelimit-tokens-reset: 2099-01-01T00:01:00Z`,
+  },
+  {
     id: 'curl-paste',
     label: 'Raw curl -v paste',
     text: `* Connected to api.example.com (93.184.216.34) port 443
